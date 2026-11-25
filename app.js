@@ -16,14 +16,15 @@ import {
   renderSubjects,
   teacherActions,
 } from "./teacher.js";
-import { clearSession, currentUser, getDb, ui, unreadCount } from "./store.js";
+import { clearSession, currentUser, flushPersist, getDb, hydrate, startSync, ui, unreadCount } from "./store.js";
 
 const actions = {
   ...authActions,
   ...sharedActions,
   ...teacherActions,
   ...studentActions,
-  logout() {
+  async logout() {
+    await flushPersist();
     clearSession();
     bus.go("#/login");
   },
@@ -146,6 +147,7 @@ function shell(user, title, body) {
         <button type="button" class="icon-btn menu-btn" data-action="toggle-nav" aria-label="เมนู">${icon("menu")}</button>
         <h1>${esc(title)}</h1>
         <div class="cluster">
+          <span id="system-save" class="system-save ${ui.systemSaved ? "" : "warn"}">${esc(ui.systemSave)}</span>
           <button type="button" class="icon-btn" data-action="toggle-theme" aria-label="สลับธีม">${icon(document.documentElement.dataset.theme === "dark" ? "sun" : "moon")}</button>
           <a class="icon-btn bell" href="${teacher ? "#/t/notifications" : "#/s/notifications"}" aria-label="การแจ้งเตือน">${icon("bell")}${unread ? `<em>${unread}</em>` : ""}</a>
           <a class="who" href="${teacher ? "#/t/settings" : "#/s/settings"}">${user.avatar ? `<img src="${user.avatar}" alt="">` : `<span>${esc(user.fullName.slice(0, 1))}</span>`}<b>${esc(user.fullName)}</b></a>
@@ -170,7 +172,7 @@ async function run(action, ...args) {
     await action(...args);
   } catch (error) {
     console.error(error);
-    toast("ทำรายการไม่สำเร็จ ถ้าเปิดไฟล์ตรงๆ ให้ใช้ Live Server แทน", "bad");
+    toast("ทำรายการไม่สำเร็จ", "bad");
   }
 }
 
@@ -262,15 +264,30 @@ document.addEventListener("focusout", (event) => {
 
 window.addEventListener("hashchange", () => bus.render());
 window.addEventListener("gradeos:remote", () => {
-  if (document.activeElement?.classList?.contains("score-input")) return;
+  const active = document.activeElement;
+  if (active && (active.classList?.contains("score-input") || ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName))) return;
   bus.render();
+});
+window.addEventListener("gradeos:persist", () => {
+  const node = document.getElementById("system-save");
+  if (!node) return;
+  node.textContent = ui.systemSave;
+  node.classList.toggle("warn", !ui.systemSaved);
 });
 
 document.documentElement.dataset.theme = localStorage.getItem("gradeos.theme") || "light";
 if (!window.crypto?.subtle) {
-  document.getElementById("app").innerHTML = `<div class="empty">เปิดเว็บผ่าน Live Server เช่น http://127.0.0.1:5500 ระบบรหัสผ่านใช้ไม่ได้ถ้าเปิดไฟล์โดยตรง</div>`;
+  document.getElementById("app").innerHTML = `<div class="empty">เปิดผ่าน http://localhost:8080 ระบบถึงจะบันทึกบัญชี รายวิชา และคะแนนแล้วเปิดขึ้นมาให้อัตโนมัติ</div>`;
   throw new Error("secure context required");
 }
-if (!location.hash) location.hash = currentUser() ? (currentUser().role === "teacher" ? "#/t" : "#/s") : "#/login";
-bus.render();
+
+async function boot() {
+  await hydrate();
+  const user = currentUser();
+  if (!location.hash) location.hash = user ? (user.role === "teacher" ? "#/t" : "#/s") : "#/login";
+  bus.render();
+  startSync();
+}
+
+boot();
 ui.saveText = ui.saveText || "พร้อมบันทึก";

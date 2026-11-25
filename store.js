@@ -1,5 +1,7 @@
 const KEY = "gradeos.v1";
 const SESSION = "gradeos.session";
+const IDB_NAME = "gradeos";
+const IDB_STORE = "kv";
 
 export const ANNOUNCE_LEVELS = [
   { id: "normal", label: "ปกติ", badge: "ok" },
@@ -44,6 +46,8 @@ export const ui = {
   sheet: { subjectId: "", classId: "", q: "", sort: "seat", dir: 1, filter: "all" },
   undo: [],
   saveText: "พร้อมบันทึก",
+  systemSave: "กำลังโหลดข้อมูล",
+  systemSaved: false,
   collapsed: {},
   riskBelow: 50,
   goalGrade: "3",
@@ -143,12 +147,16 @@ function applyStudentEmails(db) {
 
 function normalize(raw) {
   const db = blankDb();
-  if (!raw || typeof raw !== "object") return db;
+  if (!raw || typeof raw !== "object") {
+    db.revision = 0;
+    return db;
+  }
   for (const key of Object.keys(db)) {
     if (key === "settings") db.settings = { ...db.settings, ...(raw.settings || {}) };
     else if (Array.isArray(raw[key])) db[key] = raw[key];
   }
   applyStudentEmails(db);
+  db.revision = Number(raw.revision) || 0;
   db.scores.forEach((score) => {
     if (score.status === "late") score.status = "late1";
   });
@@ -179,42 +187,306 @@ function normalize(raw) {
 }
 
 let db = load();
+let idbWriteQueue = Promise.resolve();
+let localSaveOk = true;
+let remoteAvailable = false;
+let remoteDirty = false;
 
 function load() {
   try {
-    const raw = JSON.parse(localStorage.getItem(KEY) || "null");
-    const previous = Array.isArray(raw?.users) ? raw.users.map((user) => user.email) : [];
-    const next = normalize(raw);
-    if (next.users.some((user, index) => user.email !== previous[index])) {
-      localStorage.setItem(KEY, JSON.stringify(next));
-    }
-    return next;
+    return normalize(JSON.parse(localStorage.getItem(KEY) || "null"));
   } catch {
     return blankDb();
   }
+}
+
+function substance(database) {
+  return database.users.length + database.subjects.length + database.classes.length + database.enrollments.length + database.scores.length + database.items.length;
+}
+
+function openIdb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") return reject(new Error("no indexedDB"));
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const database = req.result;
+      if (!database.objectStoreNames.contains(IDB_STORE)) database.createObjectStore(IDB_STORE);
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("idb open failed"));
+  });
+}
+
+async function readIdb() {
+  try {
+    const database = await openIdb();
+    return await new Promise((resolve, reject) => {
+      const tx = database.transaction(IDB_STORE, "readonly");
+      const req = tx.objectStore(IDB_STORE).get(KEY);
+      let result = null;
+      req.onsuccess = () => {
+        result = req.result ? normalize(req.result) : null;
+      };
+      tx.oncomplete = () => {
+        database.close();
+        resolve(result);
+      };
+      tx.onerror = () => {
+        database.close();
+        reject(tx.error || req.error || new Error("idb read failed"));
+      };
+      tx.onabort = () => {
+        database.close();
+        reject(tx.error || new Error("idb read aborted"));
+      };
+    });
+  } catch {
+    return null;
+  }
+}
+
+function writeIdb(snapshot) {
+  idbWriteQueue = idbWriteQueue
+    .catch(() => false)
+    .then(async () => {
+      const database = await openIdb();
+      await new Promise((resolve, reject) => {
+        const tx = database.transaction(IDB_STORE, "readwrite");
+        tx.oncomplete = () => {
+          database.close();
+          resolve(true);
+        };
+        tx.onerror = () => {
+          database.close();
+          reject(tx.error || new Error("idb write failed"));
+        };
+        tx.onabort = () => {
+          database.close();
+          reject(tx.error || new Error("idb write aborted"));
+        };
+        tx.objectStore(IDB_STORE).put(snapshot, KEY);
+      });
+      return true;
+    })
+    .catch(() => false);
+  return idbWriteQueue;
+}
+
+function writeLocalStorage(raw) {
+  try {
+    localStorage.setItem(KEY, raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeLocal() {
+  const raw = JSON.stringify(db);
+  const lsOk = writeLocalStorage(raw);
+  const snapshot = JSON.parse(raw);
+  const idbPromise = writeIdb(snapshot);
+  localSaveOk = lsOk;
+  idbPromise.then((idbOk) => {
+    localSaveOk = lsOk || idbOk;
+    if (!localSaveOk) {
+      markPersist("บันทึกไม่สำเร็จ กรุณาดาวน์โหลดไฟล์สำรอง", false);
+    } else if (!remoteAvailable && !pushDepth) {
+      markPersist("บันทึกเฉพาะเบราว์เซอร์นี้ (ยังไม่มีฐานข้อมูลกลาง)", false);
+    }
+  });
+  return lsOk;
+}
+
+function markPersist(text, saved) {
+  ui.systemSave = text;
+  ui.systemSaved = saved;
+  window.dispatchEvent(new CustomEvent("gradeos:persist"));
+}
+
+let pushDepth = 0;
+let pushAgain = false;
+let remoteTimer = 0;
+
+async function pushRemote({ keepalive = false } = {}) {
+  clearTimeout(remoteTimer);
+  remoteTimer = 0;
+  if (pushDepth) {
+    pushAgain = true;
+    return false;
+  }
+  pushDepth += 1;
+  remoteDirty = false;
+  if (remoteAvailable) markPersist("กำลังบันทึก", false);
+  const payload = JSON.stringify(db);
+  let saved = false;
+  try {
+    const response = await fetch("/api/db", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: payload,
+      keepalive,
+    });
+    if (response.status === 404 || response.status === 405 || response.status === 501 || response.status === 503) {
+      remoteAvailable = false;
+      throw new Error("remote unavailable");
+    }
+    if (!response.ok) throw new Error("save failed");
+    remoteAvailable = true;
+    saved = true;
+    markPersist("บันทึกในระบบแล้ว", true);
+  } catch {
+    await idbWriteQueue;
+    if (!localSaveOk) markPersist("บันทึกไม่สำเร็จ กรุณาดาวน์โหลดไฟล์สำรอง", false);
+    else if (remoteAvailable) markPersist("บันทึกเฉพาะเครื่องนี้ (ซิงก์ระบบไม่สำเร็จ)", false);
+    else markPersist("บันทึกเฉพาะเบราว์เซอร์นี้ (ยังไม่มีฐานข้อมูลกลาง)", false);
+  } finally {
+    pushDepth -= 1;
+    if (pushAgain) {
+      pushAgain = false;
+      pushRemote();
+    }
+  }
+  return saved;
+}
+
+function scheduleRemote() {
+  clearTimeout(remoteTimer);
+  remoteTimer = setTimeout(() => {
+    pushRemote();
+  }, 200);
+}
+
+export async function flushPersist() {
+  await idbWriteQueue;
+  if (remoteDirty || remoteTimer) {
+    await pushRemote();
+  }
+}
+
+async function readRemote() {
+  const response = await fetch("/api/db", { cache: "no-store" });
+  if (response.status === 404 || response.status === 405 || response.status === 501 || response.status === 503) {
+    const err = new Error("remote unavailable");
+    err.unavailable = true;
+    throw err;
+  }
+  if (!response.ok) throw new Error("load failed");
+  const contentType = response.headers.get("content-type") || "";
+  if (!contentType.includes("application/json")) {
+    const err = new Error("non-json remote");
+    err.unavailable = true;
+    throw err;
+  }
+  const body = await response.json();
+  if (!body || typeof body !== "object") return null;
+  return normalize(body);
+}
+
+export async function hydrate() {
+  const idbDb = await readIdb();
+  const localScore = substance(db);
+  const idbScore = idbDb ? substance(idbDb) : 0;
+  if (idbDb && idbScore > 0 && (localScore === 0 || idbDb.revision > db.revision)) {
+    db = idbDb;
+    writeLocalStorage(JSON.stringify(db));
+  } else if (localScore > 0 && (!idbDb || db.revision > idbDb.revision)) {
+    await writeIdb(JSON.parse(JSON.stringify(db)));
+  }
+
+  let remote = null;
+  remoteAvailable = false;
+  try {
+    remote = await readRemote();
+    remoteAvailable = true;
+  } catch {
+    remoteAvailable = false;
+  }
+  const currentLocalScore = substance(db);
+  const remoteScore = remote ? substance(remote) : 0;
+  let uploaded = false;
+  if (remote && remoteScore > 0 && (currentLocalScore === 0 || remote.revision > db.revision)) {
+    db = remote;
+    writeLocal();
+    await idbWriteQueue;
+  } else if (currentLocalScore > 0 && remoteAvailable && (remoteScore === 0 || db.revision > (remote?.revision || 0))) {
+    db.revision = Math.max(Number(db.revision) || 0, Date.now());
+    writeLocal();
+    await idbWriteQueue;
+    uploaded = true;
+    await pushRemote();
+  }
+  if (uploaded) return;
+  if (remoteAvailable) markPersist(substance(db) ? "บันทึกในระบบแล้ว" : "พร้อมบันทึกในระบบ", true);
+  else if (localSaveOk) markPersist("บันทึกเฉพาะเบราว์เซอร์นี้ (ยังไม่มีฐานข้อมูลกลาง)", false);
+  else markPersist("บันทึกไม่สำเร็จ กรุณาดาวน์โหลดไฟล์สำรอง", false);
+}
+
+export function startSync() {
+  const pull = async () => {
+    if (!remoteAvailable || pushDepth || remoteDirty || remoteTimer || document.hidden) return;
+    const active = document.activeElement;
+    if (active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) return;
+    try {
+      const remote = await readRemote();
+      remoteAvailable = true;
+      if (!remote || (remote.revision || 0) <= (db.revision || 0)) return;
+      db = remote;
+      writeLocal();
+      markPersist("บันทึกในระบบแล้ว", true);
+      window.dispatchEvent(new CustomEvent("gradeos:remote"));
+    } catch (err) {
+      if (err?.unavailable) {
+        remoteAvailable = false;
+        markPersist("บันทึกเฉพาะเบราว์เซอร์นี้ (ยังไม่มีฐานข้อมูลกลาง)", false);
+        return;
+      }
+      if (!remoteAvailable) return;
+      markPersist("บันทึกเฉพาะเครื่องนี้", false);
+    }
+  };
+  setInterval(pull, 4000);
+  window.addEventListener("focus", pull);
+  document.addEventListener("visibilitychange", pull);
+  window.addEventListener("pagehide", () => {
+    if ((remoteDirty || remoteTimer) && remoteAvailable) {
+      pushRemote({ keepalive: true });
+    }
+  });
 }
 
 export function getDb() {
   return db;
 }
 
+function commitLocal(silent) {
+  db.revision = Date.now();
+  remoteDirty = true;
+  writeLocal();
+  scheduleRemote();
+  if (!silent) window.dispatchEvent(new CustomEvent("gradeos:remote"));
+}
+
 export function replaceDb(next) {
   db = normalize(next);
-  localStorage.setItem(KEY, JSON.stringify(db));
-  window.dispatchEvent(new CustomEvent("gradeos:remote"));
+  commitLocal(false);
 }
 
 export function update(mutator, { silent = false } = {}) {
   mutator(db);
-  localStorage.setItem(KEY, JSON.stringify(db));
-  if (!silent) window.dispatchEvent(new CustomEvent("gradeos:remote"));
+  commitLocal(silent);
   return db;
 }
 
 window.addEventListener("storage", (event) => {
-  if (event.key === KEY) {
-    db = load();
+  if (event.key !== KEY || !event.newValue) return;
+  try {
+    const next = normalize(JSON.parse(event.newValue));
+    if ((next.revision || 0) <= (db.revision || 0)) return;
+    db = next;
     window.dispatchEvent(new CustomEvent("gradeos:remote"));
+  } catch {
+    /* keep the current copy */
   }
 });
 
@@ -274,7 +546,16 @@ export function currentUser() {
 
 export function findUserByLogin(login) {
   const key = String(login || "").trim().toLowerCase();
-  return db.users.find((user) => user.username.toLowerCase() === key || user.email.toLowerCase() === key) || null;
+  if (!key) return null;
+  const direct = db.users.find(
+    (user) =>
+      user.username.toLowerCase() === key ||
+      user.email.toLowerCase() === key ||
+      (user.contactEmail && user.contactEmail.toLowerCase() === key)
+  );
+  if (direct) return direct;
+  const byCode = db.users.filter((user) => user.studentCode && user.studentCode.trim().toLowerCase() === key);
+  return byCode.length === 1 ? byCode[0] : null;
 }
 
 export function classCode(existing) {

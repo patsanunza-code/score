@@ -3,11 +3,13 @@ import { esc, field, toast } from "./dom.js";
 import {
   currentUser,
   findUserByLogin,
+  flushPersist,
   getDb,
   hashPassword,
   setSession,
   studentEmail,
   uid,
+  ui,
   update,
   verifyPassword,
 } from "./store.js";
@@ -41,6 +43,7 @@ export function renderLogin() {
       ${loginPortal("teacher", "ครู", "จัดการวิชา ห้องเรียน และกรอกคะแนน")}
     </div>
     <p class="gate-foot"><a href="#/forgot">ลืมรหัสผ่าน</a></p>
+    <p id="system-save" class="system-save ${ui.systemSaved ? "" : "warn"}">${esc(ui.systemSave)}</p>
   </div>`;
 }
 
@@ -68,7 +71,7 @@ export function renderForgot() {
   return `<section class="auth-card">
     <p class="eyebrow">กู้รหัสผ่าน</p>
     <h1>ตั้งรหัสผ่านใหม่</h1>
-    <p class="muted">บัญชีถูกเก็บในเบราว์เซอร์เครื่องนี้ จึงยืนยันด้วยชื่อผู้ใช้และอีเมลที่สมัครไว้ แทนการส่งอีเมล</p>
+    <p class="muted">ยืนยันด้วยชื่อผู้ใช้และอีเมลที่สมัครไว้ บัญชีถูกบันทึกในระบบ</p>
     <form data-action="forgot" class="stack">
       ${field("ชื่อผู้ใช้", "username", "", { required: true })}
       ${field("อีเมลที่ลงทะเบียน", "email", "", { type: "email", required: true })}
@@ -104,7 +107,9 @@ export const authActions = {
     const data = Object.fromEntries(new FormData(form).entries());
     const username = data.username.trim();
     const studentCode = data.studentCode?.trim() || "";
-    const email = (data.role !== "teacher" && studentEmail(studentCode)) || data.email.trim().toLowerCase();
+    const rawEmail = data.email.trim().toLowerCase();
+    const email = (data.role !== "teacher" && studentEmail(studentCode)) || rawEmail;
+    const contactEmail = rawEmail && rawEmail !== email ? rawEmail : "";
     const fullName = data.fullName.trim();
     if (fullName.length < 2 || username.length < 3) {
       toast("กรอกชื่อและชื่อผู้ใช้อย่างน้อย 3 ตัวอักษร", "bad");
@@ -118,7 +123,14 @@ export const authActions = {
       toast("รหัสผ่านยืนยันไม่ตรงกัน", "bad");
       return;
     }
-    if (getDb().users.some((user) => user.username.toLowerCase() === username.toLowerCase() || user.email === email)) {
+    if (
+      getDb().users.some(
+        (user) =>
+          user.username.toLowerCase() === username.toLowerCase() ||
+          user.email.toLowerCase() === email ||
+          (contactEmail && user.contactEmail?.toLowerCase() === contactEmail)
+      )
+    ) {
       toast("ชื่อผู้ใช้หรืออีเมลนี้ถูกใช้แล้ว", "bad");
       return;
     }
@@ -128,6 +140,7 @@ export const authActions = {
       role: data.role === "teacher" ? "teacher" : "student",
       username,
       email,
+      ...(contactEmail ? { contactEmail } : {}),
       fullName,
       avatar: "",
       status: "active",
@@ -138,14 +151,19 @@ export const authActions = {
       ...secret,
     };
     update((db) => db.users.push(user));
+    await flushPersist();
     setSession(user.id, true);
     toast("สมัครบัญชีสำเร็จ");
     bus.go(homeOf(user));
   },
   async forgot(form) {
     const data = Object.fromEntries(new FormData(form).entries());
+    const uname = data.username.trim().toLowerCase();
+    const mail = data.email.trim().toLowerCase();
     const user = getDb().users.find(
-      (item) => item.username.toLowerCase() === data.username.trim().toLowerCase() && item.email === data.email.trim().toLowerCase()
+      (item) =>
+        item.username.toLowerCase() === uname &&
+        (item.email.toLowerCase() === mail || item.contactEmail?.toLowerCase() === mail)
     );
     if (!user) {
       toast("ไม่พบบัญชีที่ตรงกับชื่อผู้ใช้และอีเมล", "bad");
@@ -161,6 +179,7 @@ export const authActions = {
       row.passwordHash = secret.passwordHash;
       row.salt = secret.salt;
     });
+    await flushPersist();
     toast("ตั้งรหัสผ่านใหม่แล้ว");
     bus.go("#/login");
   },

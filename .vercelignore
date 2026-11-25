@@ -2,3 +2,6 @@
 *.xlsx
 *.xltx
 .vscode
+server.js
+data/db.json
+data/db.json.tmp
