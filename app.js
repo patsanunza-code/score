@@ -1,3 +1,4 @@
+import { adminActions, renderAdminDashboard, renderAdminUsers } from "./admin.js";
 import { bindRoleSwitch, authActions, renderForgot, renderLogin, renderRegister } from "./auth.js";
 import { bus } from "./bus.js";
 import { esc, icon, resolveAsk, toast } from "./dom.js";
@@ -16,16 +17,16 @@ import {
   renderSubjects,
   teacherActions,
 } from "./teacher.js";
-import { clearSession, currentUser, flushPersist, getDb, hydrate, startSync, ui, unreadCount } from "./store.js";
+import { centralLogout, currentUser, getDb, hydrate, startSync, ui, unreadCount } from "./store.js";
 
 const actions = {
   ...authActions,
   ...sharedActions,
   ...teacherActions,
   ...studentActions,
+  ...adminActions,
   async logout() {
-    await flushPersist();
-    clearSession();
+    await centralLogout();
     bus.go("#/login");
   },
   "toggle-nav"() {
@@ -62,17 +63,35 @@ function render() {
     document.title = `${area === "register" ? "สมัครบัญชี" : area === "forgot" ? "ลืมรหัสผ่าน" : "เข้าสู่ระบบ"} · GradeOS`;
     return;
   }
-  if (area !== "t" && area !== "s") {
-    location.hash = user.role === "teacher" ? "#/t" : "#/s";
+  if (area !== "t" && area !== "s" && area !== "a") {
+    location.hash = user.role === "admin" ? "#/a" : user.role === "teacher" ? "#/t" : "#/s";
     return;
   }
-  if ((area === "t" && user.role !== "teacher") || (area === "s" && user.role !== "student")) {
-    location.hash = user.role === "teacher" ? "#/t" : "#/s";
+  if (
+    (area === "a" && user.role !== "admin") ||
+    (area === "t" && user.role !== "teacher" && user.role !== "admin") ||
+    (area === "s" && user.role !== "student")
+  ) {
+    location.hash = user.role === "admin" ? "#/a" : user.role === "teacher" ? "#/t" : "#/s";
     return;
   }
   let title = "ภาพรวม";
   let body = "";
-  if (user.role === "teacher") {
+  if (user.role === "admin" && area === "a") {
+    if (page === "users") {
+      title = "จัดการผู้ใช้";
+      body = renderAdminUsers(user);
+    } else if (page === "notifications") {
+      title = "แจ้งเตือน";
+      body = renderNotifications(user);
+    } else if (page === "settings") {
+      title = "ตั้งค่า";
+      body = renderSettings(user);
+    } else {
+      title = "ผู้ดูแลระบบ";
+      body = renderAdminDashboard(user);
+    }
+  } else if (user.role === "teacher" || user.role === "admin") {
     if (page === "subjects" && id) {
       title = "รายวิชา";
       body = renderSubject(user, id, tab || "overview");
@@ -116,28 +135,34 @@ function render() {
 }
 
 function shell(user, title, body) {
-  const teacher = user.role === "teacher";
-  const links = teacher
+  const admin = user.role === "admin";
+  const teacher = user.role === "teacher" || admin;
+  const homeHash = admin ? "#/a" : teacher ? "#/t" : "#/s";
+  const links = admin
+    ? [["#/a", "ภาพรวมระบบ", "grid"], ["#/a/users", "จัดการผู้ใช้", "users"], ["#/t/subjects", "รายวิชา", "book"], ["#/t/reports", "รายงาน", "file"], ["#/t/audit", "ประวัติการแก้", "chart"], ["#/a/notifications", "แจ้งเตือน", "bell"], ["#/a/settings", "ตั้งค่า", "settings"]]
+    : teacher
     ? [["#/t", "ภาพรวม", "grid"], ["#/t/subjects", "รายวิชา", "book"], ["#/t/reports", "รายงาน", "file"], ["#/t/audit", "ประวัติการแก้", "chart"], ["#/t/notifications", "แจ้งเตือน", "bell"], ["#/t/settings", "ตั้งค่า", "settings"]]
     : [["#/s", "ภาพรวม", "grid"], ["#/s/join", "เข้าร่วมวิชา", "plus"], ["#/s/assignments", "งานของฉัน", "file"], ["#/s/analytics", "วิเคราะห์", "chart"], ["#/s/notifications", "แจ้งเตือน", "bell"], ["#/s/settings", "ตั้งค่า", "settings"]];
-  const hash = location.hash.split("?")[0] || (teacher ? "#/t" : "#/s");
+  const hash = location.hash.split("?")[0] || homeHash;
   const unread = unreadCount(user.id);
   const nav = links.map(([href, label, glyph]) => {
-    const active = href === "#/t" || href === "#/s" ? hash === href : hash.startsWith(href);
+    const active = href === "#/t" || href === "#/s" || href === "#/a" ? hash === href : hash.startsWith(href);
     const badge = href.endsWith("notifications") && unread ? `<em>${unread}</em>` : "";
     return `<a class="nav-link ${active ? "active" : ""}" href="${href}">${icon(glyph)}<span>${label}</span>${badge}</a>`;
   }).join("");
-  const phoneLinks = teacher
+  const phoneLinks = admin
+    ? [["#/a", "ระบบ", "grid"], ["#/a/users", "ผู้ใช้", "users"], ["#/t/subjects", "วิชา", "book"], ["#/a/notifications", "แจ้งเตือน", "bell"], ["#/a/settings", "ตั้งค่า", "settings"]]
+    : teacher
     ? [["#/t", "ภาพรวม", "grid"], ["#/t/subjects", "รายวิชา", "book"], ["#/t/reports", "รายงาน", "file"], ["#/t/notifications", "แจ้งเตือน", "bell"], ["#/t/settings", "ตั้งค่า", "settings"]]
     : [["#/s", "ภาพรวม", "grid"], ["#/s/assignments", "งาน", "file"], ["#/s/analytics", "วิเคราะห์", "chart"], ["#/s/notifications", "แจ้งเตือน", "bell"], ["#/s/settings", "ตั้งค่า", "settings"]];
   const tabbar = phoneLinks.map(([href, label, glyph]) => {
-    const active = href === "#/t" || href === "#/s" ? hash === href : hash.startsWith(href);
+    const active = href === "#/t" || href === "#/s" || href === "#/a" ? hash === href : hash.startsWith(href);
     const badge = href.endsWith("notifications") && unread ? `<em>${unread}</em>` : "";
     return `<a class="${active ? "active" : ""}" href="${href}">${icon(glyph)}<span>${label}</span>${badge}</a>`;
   }).join("");
   return `<div class="shell">
     <aside class="sidebar">
-      <a class="brand" href="${teacher ? "#/t" : "#/s"}"><strong>GradeOS</strong><small>${esc(getDb().settings.schoolName)}</small></a>
+      <a class="brand" href="${homeHash}"><strong>GradeOS</strong><small>${esc(getDb().settings.schoolName)}</small></a>
       <nav>${nav}</nav>
       <button type="button" class="nav-link logout" data-action="logout">${icon("logout")}<span>ออกจากระบบ</span></button>
     </aside>
@@ -149,8 +174,8 @@ function shell(user, title, body) {
         <div class="cluster">
           <span id="system-save" class="system-save ${ui.systemSaved ? "" : "warn"}">${esc(ui.systemSave)}</span>
           <button type="button" class="icon-btn" data-action="toggle-theme" aria-label="สลับธีม">${icon(document.documentElement.dataset.theme === "dark" ? "sun" : "moon")}</button>
-          <a class="icon-btn bell" href="${teacher ? "#/t/notifications" : "#/s/notifications"}" aria-label="การแจ้งเตือน">${icon("bell")}${unread ? `<em>${unread}</em>` : ""}</a>
-          <a class="who" href="${teacher ? "#/t/settings" : "#/s/settings"}">${user.avatar ? `<img src="${user.avatar}" alt="">` : `<span>${esc(user.fullName.slice(0, 1))}</span>`}<b>${esc(user.fullName)}</b></a>
+          <a class="icon-btn bell" href="${admin ? "#/a/notifications" : teacher ? "#/t/notifications" : "#/s/notifications"}" aria-label="การแจ้งเตือน">${icon("bell")}${unread ? `<em>${unread}</em>` : ""}</a>
+          <a class="who" href="${admin ? "#/a/settings" : teacher ? "#/t/settings" : "#/s/settings"}">${user.avatar ? `<img src="${user.avatar}" alt="">` : `<span>${esc(user.fullName.slice(0, 1))}</span>`}<b>${esc(user.fullName)}</b></a>
         </div>
       </header>
       <div class="content">${body}</div>
@@ -284,7 +309,7 @@ if (!window.crypto?.subtle) {
 async function boot() {
   await hydrate();
   const user = currentUser();
-  if (!location.hash) location.hash = user ? (user.role === "teacher" ? "#/t" : "#/s") : "#/login";
+  if (!location.hash) location.hash = user ? (user.role === "admin" ? "#/a" : user.role === "teacher" ? "#/t" : "#/s") : "#/login";
   bus.render();
   startSync();
 }

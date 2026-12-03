@@ -8,6 +8,7 @@ import {
   enrollmentsOfSubject,
   getDb,
   itemsOf,
+  joinClassRemote,
   nextSeat,
   notify,
   scalesOf,
@@ -525,43 +526,19 @@ export const studentActions = {
     toast("บันทึกอนุทินแล้ว");
     bus.render();
   },
-  "join-class"(form) {
-    const user = currentUser();
+  async "join-class"(form) {
     const code = String(new FormData(form).get("code") || "").trim().toUpperCase();
-    const db = getDb();
-    const room = db.classes.find((item) => item.classCode.toUpperCase() === code);
-    if (!room) {
-      toast("ไม่พบรหัสห้องเรียน", "bad");
+    if (!code) {
+      toast("กรอกรหัสห้องเรียน", "bad");
       return;
     }
-    const subject = db.subjects.find((item) => item.id === room.subjectId);
-    if (!subject?.isActive) {
-      toast("รายวิชานี้ปิดรับแล้ว", "bad");
-      return;
+    try {
+      const res = await joinClassRemote(code);
+      toast(`เข้าร่วม ${res.subjectName || res.subject_name || "รายวิชา"} แล้ว`);
+      bus.go(`#/s/subjects/${res.subjectId || res.subject_id}`);
+    } catch (err) {
+      toast(err?.message || "เข้าร่วมรายวิชาไม่สำเร็จ", "bad");
     }
-    const classIds = new Set(classesOf(subject.id).map((item) => item.id));
-    if (db.enrollments.some((item) => item.studentId === user.id && classIds.has(item.classId))) {
-      toast("คุณอยู่ในรายวิชานี้แล้ว", "bad");
-      return;
-    }
-    update((database) => {
-      database.enrollments.push({
-        id: uid("en"),
-        classId: room.id,
-        studentId: user.id,
-        seatNo: nextSeat(database, room.id),
-        status: "active",
-        createdAt: new Date().toISOString(),
-      });
-      notify(database, subject.teacherId, {
-        type: "join",
-        title: "มีนักเรียนเข้าร่วม",
-        body: `${user.fullName} เข้าร่วม ${subject.name} ห้อง ${room.name}`,
-        subjectId: subject.id,
-      });
-    });
-    toast(`เข้าร่วม ${subject.name} แล้ว`);
-    bus.go(`#/s/subjects/${subject.id}`);
   },
   "send-teacher"(form) {
     const user = currentUser();

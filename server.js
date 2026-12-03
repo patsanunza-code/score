@@ -1,14 +1,14 @@
+process.env.GRADEOS_LOCAL_DB = "1";
+
 const http = require("http");
 const fs = require("fs");
 const fsp = require("fs/promises");
 const path = require("path");
+const { handleAuth, handleDb, hasRemoteStorage } = require("./api/_backend");
 
 const PORT = Number(process.env.PORT) || 8080;
 const HOST = process.env.HOST || "0.0.0.0";
 const ROOT = __dirname;
-const DATA_DIR = path.join(ROOT, "data");
-const DB_FILE = path.join(DATA_DIR, "db.json");
-const DB_TMP = path.join(DATA_DIR, "db.json.tmp");
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -21,10 +21,8 @@ const MIME = {
   ".svg": "image/svg+xml",
 };
 
-const BLOCKED_PREFIXES = ["/data", "/api", "/.git", "/.vscode", "/.vercel"];
+const BLOCKED_PREFIXES = ["/data", "/api", "/supabase", "/.git", "/.vscode", "/.vercel"];
 const BLOCKED_FILES = new Set(["/server.js", "/.gitignore", "/.vercelignore", "/.vercel-whoami.txt"]);
-
-let writeQueue = Promise.resolve();
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
@@ -34,68 +32,29 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-function readBody(req, maxBytes = 25 * 1024 * 1024) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let total = 0;
-    req.on("data", (chunk) => {
-      total += chunk.length;
-      if (total > maxBytes) {
-        reject(new Error("payload too large"));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
-  });
-}
-
-async function readDbFile() {
-  try {
-    const text = await fsp.readFile(DB_FILE, "utf8");
-    return JSON.parse(text);
-  } catch (err) {
-    if (err.code === "ENOENT") return null;
-    throw err;
-  }
-}
-
-function writeDbFile(payload) {
-  writeQueue = writeQueue.then(async () => {
-    await fsp.mkdir(DATA_DIR, { recursive: true });
-    await fsp.writeFile(DB_TMP, JSON.stringify(payload, null, 2), "utf8");
-    await fsp.rename(DB_TMP, DB_FILE);
-  });
-  return writeQueue;
-}
-
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     const pathname = decodeURIComponent(url.pathname);
 
+    if (pathname === "/api/config") {
+      const supabaseUrl = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || "").trim().replace(/\/$/, "");
+      const supabaseAnonKey = (process.env.SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "").trim();
+      const mode = supabaseUrl && supabaseAnonKey ? "supabase" : hasRemoteStorage() ? "api" : "unconfigured";
+      return sendJson(res, 200, {
+        mode,
+        supabaseUrl,
+        supabaseAnonKey,
+        remoteDbConfigured: hasRemoteStorage(),
+      });
+    }
+
+    if (pathname === "/api/auth") {
+      return await handleAuth(req, res, url.searchParams.get("action") || "");
+    }
+
     if (pathname === "/api/db") {
-      if (req.method === "GET") {
-        const current = await readDbFile();
-        return sendJson(res, 200, current);
-      }
-      if (req.method === "PUT") {
-        const raw = await readBody(req);
-        let parsed;
-        try {
-          parsed = JSON.parse(raw);
-        } catch {
-          return sendJson(res, 400, { ok: false, error: "invalid json" });
-        }
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          return sendJson(res, 400, { ok: false, error: "invalid db object" });
-        }
-        await writeDbFile(parsed);
-        return sendJson(res, 200, { ok: true, revision: Number(parsed.revision) || 0 });
-      }
-      return sendJson(res, 405, { ok: false, error: "method not allowed" });
+      return await handleDb(req, res);
     }
 
     if (req.method !== "GET" && req.method !== "HEAD") {

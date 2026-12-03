@@ -56,7 +56,8 @@ function term() {
 }
 
 function subjectsOf(user) {
-  return getDb().subjects.filter((subject) => subject.teacherId === user.id).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const list = user.role === "admin" ? getDb().subjects : getDb().subjects.filter((subject) => subject.teacherId === user.id);
+  return list.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
 function leavesFor(subjectId) {

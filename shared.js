@@ -1,14 +1,14 @@
 import { bus } from "./bus.js";
 import { closeModal, esc, field, fmtWhen, toast } from "./dom.js";
 import {
+  centralChangePassword,
   currentUser,
   exportPayload,
   getDb,
-  hashPassword,
+  migrateLegacyData,
   replaceDb,
   studentEmail,
   update,
-  verifyPassword,
 } from "./store.js";
 
 export function renderNotifications(user) {
@@ -24,8 +24,9 @@ export function renderNotifications(user) {
 }
 
 export function renderSettings(user) {
-  const teacher = user.role === "teacher";
-  return `<div class="page-head"><div><h2>ข้อมูลส่วนตัว</h2><p class="muted">สถานะบัญชี: <span class="badge ok">${user.status === "active" ? "ใช้งานอยู่" : "ปิดใช้งาน"}</span> · ${teacher ? "ครู" : "นักเรียน"}</p></div>
+  const teacher = user.role === "teacher" || user.role === "admin";
+  const roleLabel = user.role === "admin" ? "ผู้ดูแลระบบ" : user.role === "teacher" ? "ครู" : "นักเรียน";
+  return `<div class="page-head"><div><h2>ข้อมูลส่วนตัว</h2><p class="muted">สถานะบัญชี: <span class="badge ok">${user.status === "active" ? "ใช้งานอยู่" : "ปิดใช้งาน"}</span> · ${roleLabel}</p></div>
     <button type="button" class="btn ghost" data-action="logout">ออกจากระบบ</button></div>
     <div class="grid-2">
       <form class="card stack" data-action="save-profile">
@@ -52,17 +53,18 @@ export function renderSettings(user) {
       </form>
     </div>
     ${teacher ? `<form class="card stack" data-action="save-school">
-      <h3>ตั้งค่าระบบบนเครื่องนี้</h3>
+      <h3>ตั้งค่าระบบ</h3>
       ${field("ชื่อระบบ", "schoolName", getDb().settings.schoolName)}
-      <p class="hint">รหัสเชิญครูยังไม่เปิดใช้ ครูและนักเรียนสมัครจากช่องของตนเองได้เลย</p>
+      <p class="hint">ข้อมูลถูกบันทึกในฐานข้อมูลกลาง และเชื่อมบัญชีข้ามอุปกรณ์</p>
       <button class="btn primary" type="submit">บันทึกการตั้งค่า</button>
     </form>
     <section class="card stack">
-      <h3>สำรองข้อมูล</h3>
-      <p class="muted">ข้อมูลทั้งระบบถูกเก็บในเบราว์เซอร์นี้ ดาวน์โหลดไฟล์สำรองไว้ย้ายเครื่องหรือกันข้อมูลหาย</p>
+      <h3>สำรองข้อมูลและย้ายข้อมูลเดิม</h3>
+      <p class="muted">ดาวน์โหลดไฟล์สำรอง .json หรือนำเข้าข้อมูลเดิมจากไฟล์สำรอง / เครื่องเดิมขึ้นระบบกลาง</p>
       <div class="cluster">
         <button type="button" class="btn primary" data-action="backup-download">ดาวน์โหลดไฟล์สำรอง</button>
         <label class="btn ghost">นำเข้าไฟล์สำรอง<input type="file" accept="application/json,.json" data-action="backup-import" hidden></label>
+        <button type="button" class="btn ghost" data-action="migrate-legacy">นำเข้าข้อมูลเดิมจากเครื่องนี้</button>
       </div>
     </section>` : ""}`;
 }
@@ -86,7 +88,7 @@ export const sharedActions = {
       const row = db.users.find((item) => item.id === user.id);
       row.fullName = data.fullName.trim();
       row.email = email;
-      if (row.role === "teacher") row.school = data.school?.trim() || "";
+      if (row.role === "teacher" || row.role === "admin") row.school = data.school?.trim() || "";
       else {
         row.studentCode = studentCode;
         row.gradeLevel = data.gradeLevel?.trim() || "";
@@ -96,24 +98,27 @@ export const sharedActions = {
     bus.render();
   },
   async "save-password"(form) {
-    const user = currentUser();
     const data = Object.fromEntries(new FormData(form).entries());
-    if (!(await verifyPassword(user, data.current))) {
-      toast("รหัสผ่านปัจจุบันไม่ถูกต้อง", "bad");
-      return;
-    }
     if (data.password.length < 6 || data.password !== data.confirm) {
       toast("รหัสผ่านใหม่ไม่ตรงกันหรือสั้นเกินไป", "bad");
       return;
     }
-    const secret = await hashPassword(data.password);
-    update((db) => {
-      const row = db.users.find((item) => item.id === user.id);
-      row.passwordHash = secret.passwordHash;
-      row.salt = secret.salt;
-    });
-    form.reset();
-    toast("เปลี่ยนรหัสผ่านแล้ว");
+    try {
+      await centralChangePassword({ current: data.current, password: data.password });
+      form.reset();
+      toast("เปลี่ยนรหัสผ่านแล้ว");
+    } catch (err) {
+      toast(err?.message || "เปลี่ยนรหัสผ่านไม่สำเร็จ", "bad");
+    }
+  },
+  async "migrate-legacy"() {
+    try {
+      await migrateLegacyData();
+      toast("นำเข้าข้อมูลเดิมขึ้นระบบกลางแล้ว");
+      bus.render();
+    } catch (err) {
+      toast(err?.message || "ไม่พบข้อมูลเดิมในเครื่อง", "bad");
+    }
   },
   "save-school"(form) {
     const data = Object.fromEntries(new FormData(form).entries());

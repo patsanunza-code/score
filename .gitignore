@@ -2,3 +2,5 @@
 Thumbs.db
 data/db.json
 data/db.json.tmp
+data/sessions.json
+data/sessions.json.tmp
